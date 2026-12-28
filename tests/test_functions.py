@@ -1,7 +1,9 @@
 import ast
 import hashlib
+import http.server
 import json
 import sys
+import threading
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -268,21 +270,136 @@ def test_safe_folder(tmp_path, layout):
         safe_to_tiff(tmp_path/"p.SAFE", tmp_path/"x.tif", ["B08"])
 
 
-def test_sentinel2_search_and_download(tmp_path, monkeypatch):
-    source = tmp_path/"B04.tif"
-    source.write_bytes(b"abc"*1000)
-    good = "1220"+hashlib.sha256(source.read_bytes()).hexdigest()
-    item = {"id": "S2", "assets": {"red": {"href": source.as_uri(), "file:checksum": good}}}
-    scenes = {"features": [{"id": n, "properties": {"eo:cloud_cover": c}} for n, c in (("a", 9), ("b", 60), ("c", 1))]}
-    monkeypatch.setattr(download_sentinel2, "get_json", lambda url: scenes if "/search?" in url else item)
-    assert [i["id"] for i in download_sentinel2.search([75, 22, 76, 23], "2026-11-01", "2026-11-30", 20)] == ["c", "a"]
-    folder = download_sentinel2.download("S2", ["red"], tmp_path/"d")
-    assert (folder/"red.tif").read_bytes() == source.read_bytes()
-    item["assets"]["red"]["file:checksum"] = "1220"+"0"*64
+def scene_item(name, cloud, area):
+    return {"id": name, "properties": {"eo:cloud_cover": cloud}, "geometry": box(*area).__geo_interface__}
+
+
+def test_sentinel2_search_reads_every_page_and_sorts(monkeypatch):
+    whole = (74, 21, 77, 24)
+    pages = {"first": {"features": [scene_item("half", 0, (74, 21, 75.5, 24)), scene_item("cloudy", 60, whole)],
+                       "links": [{"rel": "next", "href": "second"}]},
+             "second": {"features": [scene_item("fair", 9, whole), scene_item("clear", 1, whole),
+                                     scene_item("away", 0, (10, 10, 11, 11))], "links": []}}
+    asked = []
+
+    def answer(url):
+        asked.append(url)
+        return pages["second" if url == "second" else "first"]
+    monkeypatch.setattr(download_sentinel2, "get_json", answer)
+    found = download_sentinel2.search([75, 22, 76, 23], "2026-11-01", "2026-11-30", 20)
+    assert [(i["id"], i["coverage"]) for i in found] == [("clear", 100), ("fair", 100), ("half", 50)]
+    assert len(asked) == 2 and "2026-11-01T00%3A00%3A00Z%2F2026-11-30T23%3A59%3A59Z" in asked[0]
+    for bad in ([76, 22, 75, 23], [75, 22, 76, 95]):
+        with pytest.raises(ValueError):
+            download_sentinel2.search(bad, "2026-11-01", "2026-11-30")
+    with pytest.raises(ValueError, match="after"):
+        download_sentinel2.search([75, 22, 76, 23], "2026-12-01", "2026-11-30")
+
+
+def test_sentinel2_areas(tmp_path, monkeypatch):
+    west, south, east, north = download_sentinel2.bbox_from_point(75.86, 22.72, 10)
+    square = gpd.GeoSeries([box(west, south, east, north)], crs=4326).to_crs(32643)
+    assert square.area[0] == pytest.approx(1e8, rel=0.01)
+    vector(tmp_path/"a.gpkg", [box(X, Y, X+1000, Y+1000)])
+    assert download_sentinel2.bbox_from_file(tmp_path/"a.gpkg")[0] == pytest.approx(75, abs=0.01)
+    monkeypatch.setattr(download_sentinel2, "get_json", lambda url: [
+        {"boundingbox": ["22.5", "22.9", "75.7", "76.0"], "display_name": "Indore"}] if "Indore" in url else [])
+    assert download_sentinel2.bbox_from_place("Indore") == [75.7, 22.5, 76.0, 22.9]
+    with pytest.raises(ValueError, match="not found"):
+        download_sentinel2.bbox_from_place("Nowhere")
+
+
+class RangeServer(http.server.BaseHTTPRequestHandler):
+    """Serves the files of a folder and supports partial requests, as Amazon S3 does."""
+    folder = None
+    ranges = []
+
+    def log_message(self, *_):
+        pass
+
+    def do_HEAD(self):
+        self.do_GET(False)
+
+    def do_GET(self, body=True):
+        path = self.folder/self.path.strip("/")
+        if not path.is_file():
+            self.send_error(404)
+            return
+        data, wanted = path.read_bytes(), self.headers.get("Range")
+        total = len(data)
+        if wanted:
+            first, last = wanted.removeprefix("bytes=").split("-")
+            first, last = int(first), min(int(last) if last else total-1, total-1)
+            self.ranges.append((path.name, first))
+            data = data[first:last+1]
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {first}-{last}/{total}")
+        else:
+            self.send_response(200)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if body:
+            self.wfile.write(data)
+
+
+@pytest.fixture
+def server(tmp_path, monkeypatch):
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    RangeServer.folder, RangeServer.ranges = tmp_path, []
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), RangeServer) as running:
+        threading.Thread(target=running.serve_forever, daemon=True).start()
+        yield f"http://127.0.0.1:{running.server_port}"
+        running.shutdown()
+
+
+def test_sentinel2_download_continues_and_checks(tmp_path, server):
+    content = bytes(range(256))*4000
+    (tmp_path/"B04.tif").write_bytes(content)
+    red = {"href": f"{server}/B04.tif", "file:size": len(content),
+           "file:checksum": "1220"+hashlib.sha256(content).hexdigest()}
+    item = {"id": "S2", "assets": {"red": red}}
+    (tmp_path/"d/S2").mkdir(parents=True)
+    (tmp_path/"d/S2/red.tif.part").write_bytes(content[:1000])
+    saved, = download_sentinel2.download(item, ["red"], tmp_path/"d")
+    assert saved.read_bytes() == content and RangeServer.ranges == [("B04.tif", 1000)]
+    # A complete but damaged leftover is replaced.
+    (tmp_path/"e/S2").mkdir(parents=True)
+    (tmp_path/"e/S2/red.tif.part").write_bytes(b"x"*len(content))
+    assert download_sentinel2.download(item, ["red"], tmp_path/"e")[0].read_bytes() == content
+    red["file:checksum"] = "1220"+"0"*64
     with pytest.raises(OSError, match="damaged"):
-        download_sentinel2.download("S2", ["red"], tmp_path/"e")
-    with pytest.raises(ValueError, match="Not available"):
-        download_sentinel2.download("S2", ["nope"], tmp_path/"d")
+        download_sentinel2.download(item, ["red"], tmp_path/"f")
+    assert not list((tmp_path/"f/S2").glob("red*"))
+    red["file:size"] = 10**18
+    with pytest.raises(OSError, match="disk space"):
+        download_sentinel2.download(item, ["red"], tmp_path/"g")
+    with pytest.raises(ValueError, match="Not available: nope"):
+        download_sentinel2.download(item, ["nope"], tmp_path/"d")
+
+
+def test_sentinel2_clip_lines_up_and_copies_pixels(tmp_path, server):
+    random = np.random.default_rng(0)
+    fine = random.integers(1000, 9000, (600, 600)).astype("uint16")
+    coarse = random.integers(1, 11, (300, 300)).astype("uint8")
+    write(tmp_path/"B04.tif", fine, 10, tiled=True, blockxsize=256, blockysize=256)
+    write(tmp_path/"SCL.tif", coarse, 20, tiled=True, blockxsize=256, blockysize=256)
+    with rasterio.open(tmp_path/"B04.tif", "r+") as src:
+        src.scales, src.offsets = (0.0001,), (-0.1,)
+    item = {"id": "S2", "assets": {"red": {"href": f"{server}/B04.tif"}, "scl": {"href": f"{server}/SCL.tif"}}}
+    area = gpd.GeoSeries([box(X+1005, Y-3005, X+2995, Y-2005)], crs=32643).to_crs(4326).total_bounds.tolist()
+    red, scl = download_sentinel2.download(item, ["red", "scl"], tmp_path/"d", area)
+    with rasterio.open(red) as r, rasterio.open(scl) as c:
+        assert r.bounds == c.bounds and r.scales == (0.0001,) and r.offsets == (-0.1,)
+        left, bottom, right, top = r.bounds
+        assert left <= X+1005 and right >= X+2995 and top >= Y-2005 and bottom <= Y-3005
+        assert (left-X) % 60 == (Y-top) % 60 == 0
+        row, column = int((Y-top)/10), int((left-X)/10)
+        np.testing.assert_array_equal(r.read(1), fine[row:row+r.height, column:column+r.width])
+        np.testing.assert_array_equal(c.read(1), coarse[row//2:row//2+c.height, column//2:column//2+c.width])
+    with pytest.raises(ValueError, match="outside"):
+        download_sentinel2.clip(f"{server}/B04.tif", tmp_path/"x.tif", [70, 10, 70.1, 10.1])
 
 
 # A stand-in for SNAP's gpt program. It reads the graph and writes a small result in the layout

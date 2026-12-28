@@ -82,7 +82,7 @@ extract_polygonvalue("ndvi.tif", "fields.gpkg", "fields_ndvi.gpkg")
 | Helper, check, slicing, stitching, tiff, labels and mask scripts | Automated tests with known answers, and runs on a real Sentinel-2 scene of Indore |
 | `.SAFE` conversion | Automated tests on small L1C and L2A folders, and real Indore bands arranged as a `.SAFE` folder; not a complete ESA product |
 | COCO masks, S3 | Automated tests only; S3 with a stand-in, not a real bucket |
-| Sentinel-2 download | Automated tests with local files; the search address was checked against the live service |
+| Sentinel-2 download | Automated tests with a local server; clipped pixels compared with a full tile; and a live run for Indore from the public archive with `--place` and `--clip` |
 | Sentinel-1 preprocessing | Setting names compared with ESA's source code for SNAP 10 to 14, and automated tests with a stand-in for SNAP. **Not yet run with SNAP itself** |
 | Earth Engine notebook | Syntax only. **It was not run**, because it needs an account |
 
@@ -91,6 +91,24 @@ extract_polygonvalue("ndvi.tif", "fields.gpkg", "fields_ndvi.gpkg")
 - Most functions read whole bands into memory. For very large images, cut them into tiles first.
 - Label masks hold class numbers from 1 to 254; 0 is background and 255 is no data.
 - JPEG output is for viewing only. Class masks are always PNG or GeoTIFF.
+
+## Download Sentinel-2
+
+```bash
+# List the scenes over a place, the best first
+python data_acquisition/sentinel/download_sentinel2.py --place "Indore, India" --start 2026-11-01 --end 2026-11-30
+
+# Download 10 x 10 km around a point from the best scene with at most 20% cloud
+python data_acquisition/sentinel/download_sentinel2.py --point 75.86 22.72 --size-km 10 \
+  --start 2026-11-01 --end 2026-11-30 --cloud 20 --download 1 --clip --assets red nir scl
+```
+
+- **No account.** Images come from [Earth Search](https://earth-search.aws.element84.com/v1).
+- **`--clip` reads only your area.** The second example reads 13 MB instead of 481 MB. Pixels are not changed, and bands
+  of 10, 20 and 60 m line up.
+- **Area:** `--bbox`, `--point`, `--area` with a vector file, or `--place` with a name from OpenStreetMap.
+- **Whole tiles** continue after an interruption and are checked against the checksum of the archive.
+- The cloud percentage is for the whole tile. Use the `scl` band to check your own area.
 
 ## Sentinel-1
 
