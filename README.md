@@ -33,7 +33,7 @@ Each script shows its options with `--help`.
 | Stack the bands of a Sentinel-2 `.SAFE` folder into one GeoTIFF | `data_acquisition/sentinel/convert_jp2_to_tiff.py` |
 | Download Sentinel-2, Landsat 8 or MODIS from Google Earth Engine | `data_acquisition/GEE/gee_catalogue_data_download.ipynb` |
 | Check a GeoTIFF for common problems | `data_check/check_raster.py` |
-| Sentinel-1 GRD to backscatter in decibels, with ESA SNAP | `data_preprocessing/SAR/GRD_preprocessing.py` |
+| Sentinel-1 GRD to terrain-corrected backscatter in decibels, with ESA SNAP | `data_preprocessing/SAR/sentinel1_grd.py` |
 | Cut a GeoTIFF into tiles that keep their position | `data_slicing/slicing_rasterio.py` |
 | Cut an image into equal arrays | `data_slicing/slicing_numpy.py` |
 | Join tiles again | `data_stitching/stitch.py` |
@@ -83,7 +83,7 @@ extract_polygonvalue("ndvi.tif", "fields.gpkg", "fields_ndvi.gpkg")
 | `.SAFE` conversion | Automated tests on small L1C and L2A folders, and real Indore bands arranged as a `.SAFE` folder; not a complete ESA product |
 | COCO masks, S3 | Automated tests only; S3 with a stand-in, not a real bucket |
 | Sentinel-2 download | Automated tests with local files; the search address was checked against the live service |
-| Sentinel-1 preprocessing | Order and settings of the steps only. **It was not run in SNAP** |
+| Sentinel-1 preprocessing | Setting names compared with ESA's source code for SNAP 10 to 14, and automated tests with a stand-in for SNAP. **Not yet run with SNAP itself** |
 | Earth Engine notebook | Syntax only. **It was not run**, because it needs an account |
 
 ## Limits
@@ -92,8 +92,25 @@ extract_polygonvalue("ndvi.tif", "fields.gpkg", "fields_ndvi.gpkg")
 - Label masks hold class numbers from 1 to 254; 0 is background and 255 is no data.
 - JPEG output is for viewing only. Class masks are always PNG or GeoTIFF.
 
-## Credit
+## Sentinel-1
 
-The Sentinel-1 steps build on
-[Sentinel-1-preprocessing-using-Snappy](https://github.com/wajuqi/Sentinel-1-preprocessing-using-Snappy) by wajuqi.
+```bash
+python data_preprocessing/SAR/sentinel1_grd.py S1A_IW_GRDH_1SDV_....zip output --bbox 75.7 22.6 76.0 22.8
+```
+
+This needs [ESA SNAP](https://step.esa.int), a free program. The script writes a SNAP processing graph and runs it
+with SNAP's command-line tool, `gpt`. The steps and their order follow ESA's help pages:
+
+1. Apply the orbit file
+2. Remove GRD border noise, before thermal noise as ESA asks
+3. Remove thermal noise
+4. Calibrate to sigma0
+5. Cut to the area of `--bbox`, and filter speckle if `--speckle-filter` is given
+6. Terrain correction with the Copernicus 30 m elevation model
+
+The script itself converts to decibels. SNAP's own step writes values of zero or less as about 0 dB, which looks like
+a very bright target; here they become no data. `--print-graph` shows the graph without running SNAP.
+
+## Provenance
+
 This version was prepared with AI assistance.

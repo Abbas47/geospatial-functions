@@ -1,6 +1,9 @@
 import ast
 import hashlib
 import json
+import sys
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,7 +26,7 @@ from slicing_numpy import slice_scene
 from slicing_rasterio import slice_raster
 from stitch import stitch_rasters, stitch_tiles
 import download_sentinel2
-import GRD_preprocessing
+import sentinel1_grd
 
 X, Y = 500000, 2500000
 
@@ -282,21 +285,101 @@ def test_sentinel2_search_and_download(tmp_path, monkeypatch):
         download_sentinel2.download("S2", ["nope"], tmp_path/"d")
 
 
-def test_sar_steps_order_and_parameters():
-    """Checks the calls made to SNAP with a stand-in. It does not run SNAP."""
-    calls = []
+# A stand-in for SNAP's gpt program. It reads the graph and writes a small result in the layout
+# and with the header text that SNAP uses (EnviHeader.java in ESA's snap-engine).
+FAKE_GPT = r"""#!{python}
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+import numpy as np
+graph = ET.parse(sys.argv[1]).getroot()
+nodes = {{n.get("id"): n for n in graph.findall("node")}}
+if nodes["Read"].find("parameters/file").text.count("broken"):
+    sys.exit(1)
+target = Path(nodes["Write"].find("parameters/file").text)
+folder = target.with_suffix(".data")
+folder.mkdir()
+target.write_text("<Dimap_Document/>")
+values = np.array([[0.1, 1.0, 0.0], [-0.02, 0.01, 10.0]])
+for band, factor in (("Sigma0_VH", 0.1), ("Sigma0_VV", 1.0)):
+    (values*factor).astype(">f4").tofile(folder/(band+".img"))
+    (folder/(band+".hdr")).write_text("ENVI\ndescription = {{" + band + "}}\nsamples = 3\nlines = 2\nbands = 1\n"
+        "header offset = 0\nfile type = ENVI Standard\ndata type = 4\ninterleave = bsq\nbyte order = 1\n"
+        "map info = {{UTM,1.0,1.0,580000.0,2520000.0,10.0,10.0,43,North,World Geodetic System 1984,units=Meters}}\n")
+"""
 
-    class Map(dict):
-        put = dict.__setitem__
 
-    def create(operator, values, source):
-        calls.append((operator, dict(values)))
-        return operator
-    snappy = SimpleNamespace(HashMap=Map, GPF=SimpleNamespace(createProduct=create))
-    GRD_preprocessing.preprocess(snappy, "product", "VV", 40)
-    assert [c[0] for c in calls] == ["Apply-Orbit-File", "ThermalNoiseRemoval", "Calibration", "Speckle-Filter",
-                                     "Terrain-Correction", "LinearToFromdB"]
-    assert calls[2][1]["sourceBands"] == "Intensity_VV" and calls[4][1]["pixelSpacingInMeter"] == 40
+@pytest.fixture
+def grd(tmp_path):
+    path = tmp_path/"S1A_IW_GRDH_1SDV_20261129T003000_TEST.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("X.SAFE/manifest.safe", "<a><gml:coordinates>22.0,74.5 22.4,77.0 23.9,76.7 23.5,74.2"
+                                                 "</gml:coordinates></a>")
+    return path
+
+
+@pytest.fixture
+def gpt(tmp_path):
+    path = tmp_path/"gpt"
+    path.write_text(FAKE_GPT.format(python=sys.executable))
+    path.chmod(0o755)
+    return str(path)
+
+
+def test_utm_zone(grd):
+    assert sentinel1_grd.utm_epsg(75.86, 22.72) == 32643
+    assert sentinel1_grd.utm_epsg(-70.6, -33.4) == 32719
+    assert sentinel1_grd.utm_epsg(180, 10) == 32660
+    assert sentinel1_grd.choose_epsg(grd) == 32643
+    assert sentinel1_grd.choose_epsg(grd, [78.1, 22, 78.3, 23]) == 32644
+
+
+def test_sar_graph_order_and_settings(grd):
+    # Names and choices taken from the @Parameter lines of the operators in ESA's microwave-toolbox.
+    known = {"Read": {"file"}, "Write": {"file", "formatName"}, "Remove-GRD-Border-Noise": set(),
+             "Apply-Orbit-File": {"orbitType", "continueOnFail"}, "ThermalNoiseRemoval": {"removeThermalNoise"},
+             "Calibration": {"outputSigmaBand", "outputImageScaleInDb"}, "Subset": {"geoRegion", "copyMetadata"},
+             "Speckle-Filter": {"filter"},
+             "Terrain-Correction": {"demName", "pixelSpacingInMeter", "mapProjection", "nodataValueAtSea"}}
+    text = sentinel1_grd.build_graph(grd, "out.dim", 32643, 20, [75.7, 22.6, 76, 22.8], "Refined Lee")
+    nodes = ET.fromstring(text).findall("node")
+    assert [n.get("id") for n in nodes] == [
+        "Read", "Apply-Orbit-File", "Remove-GRD-Border-Noise", "ThermalNoiseRemoval", "Calibration", "Subset",
+        "Speckle-Filter", "Terrain-Correction", "Write"]
+    for before, node in zip([None, *nodes], nodes):
+        assert {p.tag for p in node.find("parameters")} == known[node.get("id")]
+        links = [s.get("refid") for s in node.find("sources")]
+        assert links == ([before.get("id")] if before is not None else [])
+    assert nodes[1].find("parameters/orbitType").text == "Sentinel Precise (Auto Download)"
+    assert nodes[7].find("parameters/mapProjection").text == "EPSG:32643"
+    assert nodes[7].find("parameters/nodataValueAtSea").text == "true"
+    short = ET.fromstring(sentinel1_grd.build_graph(grd, "out.dim", 32643)).findall("node")
+    assert len(short) == 7
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="The stand-in program is a script")
+def test_sar_run_with_stand_in(tmp_path, grd, gpt):
+    results = sentinel1_grd.preprocess(grd, tmp_path/"out", gpt=gpt)
+    assert sorted(results) == ["VH", "VV"]
+    with rasterio.open(results["VV"]) as src:
+        data = src.read(1)
+        assert src.crs.to_epsg() == 32643 and src.transform == from_origin(580000, 2520000, 10, 10)
+        assert src.tags()["units"] == "dB"
+    np.testing.assert_allclose(data, [[-10, 0, np.nan], [np.nan, -20, 10]], atol=1e-5)
+    np.testing.assert_allclose(read(results["VH"])[0, :2], [-20, -10], atol=1e-5)
+    assert sorted(p.name for p in (tmp_path/"out").iterdir()) == sorted(p.name for p in results.values())
+    linear = sentinel1_grd.preprocess(grd, tmp_path/"lin", gpt=gpt, linear=True)
+    assert read(linear["VV"])[1, 2] == 10
+
+
+def test_sar_errors(tmp_path, grd, gpt):
+    broken = grd.rename(tmp_path/"broken_GRDH.zip")
+    with pytest.raises(RuntimeError, match="SNAP stopped"):
+        sentinel1_grd.preprocess(broken, tmp_path/"o", gpt=gpt)
+    with pytest.raises(ValueError, match="not a Sentinel-1 GRD"):
+        sentinel1_grd.preprocess("S1A_IW_SLC__1SDV.zip", tmp_path/"o", gpt=gpt)
+    with pytest.raises(FileNotFoundError, match="Install SNAP"):
+        sentinel1_grd.preprocess(broken, tmp_path/"o", gpt=str(tmp_path/"nothing"))
 
 
 def test_notebook_is_valid_python():
