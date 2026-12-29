@@ -124,6 +124,12 @@ python data_acquisition/sentinel/download_sentinel2.py --point 75.86 22.72 --siz
 
 ## Sentinel-1
 
+![Sentinel-1 backscatter around Pattani, Thailand, in VV and VH, 22 December 2022](docs/sentinel1_pattani.png)
+
+*Pattani, Thailand, 22 December 2022: a real GRD scene after the steps below, 22 x 16 km at 10 m, with the Lee filter and
+SRTM elevation, in SNAP 8. The town and port are bright, calm water is dark. Both scripts gave identical pixels.
+Contains modified Copernicus Sentinel data 2022.*
+
 Find and download the images:
 
 ```bash
