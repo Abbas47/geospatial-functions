@@ -1,6 +1,7 @@
 import ast
 import hashlib
 import http.server
+import io
 import json
 import sys
 import threading
@@ -27,8 +28,16 @@ from shp_to_TiffMask import polygons_to_mask
 from slicing_numpy import slice_scene
 from slicing_rasterio import slice_raster
 from stitch import stitch_rasters, stitch_tiles
+import download_copernicus
 import download_sentinel2
 import sentinel1_grd
+from draw_boxes import draw_boxes
+from grid_over_area import grid_over_area
+from photos_to_jpeg import photos_to_jpeg
+from points_at_image_time import points_at_image_time, time_from_name
+from select_tiles import select_tiles
+from tiff_to_jp2 import tiff_to_jp2
+from zip_shapefiles import zip_shapefiles
 
 X, Y = 500000, 2500000
 
@@ -497,6 +506,238 @@ def test_sar_errors(tmp_path, grd, gpt):
         sentinel1_grd.preprocess("S1A_IW_SLC__1SDV.zip", tmp_path/"o", gpt=gpt)
     with pytest.raises(FileNotFoundError, match="Install SNAP"):
         sentinel1_grd.preprocess(broken, tmp_path/"o", gpt=str(tmp_path/"nothing"))
+
+
+# bands and no data --------------------------------------------------------
+
+def test_extract_bands_keeps_order_and_pixels(tmp_path, scene):
+    path, data = scene
+    gh.extract_bands(path, tmp_path/"rgb.tif", [3, 1])
+    with rasterio.open(tmp_path/"rgb.tif") as src:
+        assert np.array_equal(src.read(), data[[2, 0]]) and src.nodata == 0
+        assert src.transform == from_origin(X, Y, 10, 10)
+
+
+def test_fill_nodata_value(tmp_path):
+    data = np.array([[1, np.nan, 3], [-9, 5, np.inf]], "float32")
+    write(tmp_path/"a.tif", data, nodata=-9)
+    gh.fill_nodata_value(tmp_path/"a.tif", tmp_path/"b.tif", -1)
+    assert read(tmp_path/"b.tif").tolist() == [[1, -1, 3], [-1, 5, -1]]
+    with pytest.raises(ValueError, match="real value"):
+        gh.fill_nodata_value(tmp_path/"a.tif", tmp_path/"c.tif", 5)
+    write(tmp_path/"bytes.tif", np.ones((2, 2), "uint8"))
+    with pytest.raises(ValueError, match="does not fit"):
+        gh.fill_nodata_value(tmp_path/"bytes.tif", tmp_path/"d.tif", -1)
+
+
+def test_trim_nodata_moves_the_corner(tmp_path):
+    data = np.zeros((2, 6, 8), "uint16")
+    data[0, 2, 3], data[1, 4, 5] = 7, 8
+    write(tmp_path/"a.tif", data)
+    gh.trim_nodata(tmp_path/"a.tif", tmp_path/"b.tif")
+    with rasterio.open(tmp_path/"b.tif") as src:
+        assert np.array_equal(src.read(), data[:, 2:5, 3:6])
+        assert (src.bounds.left, src.bounds.top) == (X+30, Y-20)
+    write(tmp_path/"empty.tif", np.zeros((3, 3), "uint8"))
+    with pytest.raises(ValueError, match="no valid pixels"):
+        gh.trim_nodata(tmp_path/"empty.tif", tmp_path/"c.tif")
+
+
+def test_select_tiles(tmp_path):
+    folder = tmp_path/"tiles"
+    folder.mkdir()
+    good = np.arange(1, 101, dtype="float32").reshape(10, 10)
+    one_missing, nan = good.copy(), good.copy()
+    one_missing[0, 0], nan[:5] = 0, np.nan
+    for name, data in dict(good=good, one_missing=one_missing, nan=nan, flat=good*0+5, small=good[:, :6]).items():
+        write(folder/f"{name}.tif", data)
+    result = select_tiles(folder, tmp_path/"strict", 10)
+    assert result == {"good.tif": None, "one_missing.tif": "no data 1.0%", "nan.tif": "no data 50.0%",
+                      "flat.tif": "one value only", "small.tif": "size 6 x 10"}
+    assert [p.name for p in (tmp_path/"strict").iterdir()] == ["good.tif"]
+    assert len(list(folder.iterdir())) == 5  # nothing is deleted
+    assert select_tiles(folder, tmp_path/"loose", 10, max_nodata=1)["one_missing.tif"] is None
+    with pytest.raises(ValueError, match="different"):
+        select_tiles(folder, folder)
+
+
+# conversion ---------------------------------------------------------------
+
+def test_jp2(tmp_path):
+    rng = np.random.default_rng(0)
+    data = (rng.integers(1, 3000, (3, 8, 8), "uint16")).repeat(16, 1).repeat(16, 2)
+    path = write(tmp_path/"a.tif", data)
+    tiff_to_jp2(path, tmp_path/"same.jp2")
+    with rasterio.open(tmp_path/"same.jp2") as src:
+        assert src.driver == "JP2OpenJPEG" and np.array_equal(src.read(), data)
+        assert src.crs.to_epsg() == 32643 and src.transform.almost_equals(from_origin(X, Y, 10, 10))
+    tiff_to_jp2(path, tmp_path/"small.jp2", quality=5)
+    assert (tmp_path/"small.jp2").stat().st_size < (tmp_path/"same.jp2").stat().st_size
+    with pytest.raises(ValueError, match="Quality"):
+        tiff_to_jp2(path, tmp_path/"b.jp2", quality=32650)
+    with pytest.raises(ValueError, match="float32"):
+        tiff_to_jp2(write(tmp_path/"f.tif", np.ones((4, 4), "float32")), tmp_path/"f.jp2")
+
+
+def test_photos_keep_position_and_stand_upright(tmp_path):
+    folder = tmp_path/"photos"
+    folder.mkdir()
+    exif = Image.Exif()
+    exif[274] = 6  # the camera was held sideways
+    exif.get_ifd(34853).update({1: "S", 2: (22.0, 43.0, 12.0), 3: "W", 4: (75.0, 51.0, 36.0)})
+    Image.new("RGB", (40, 20), "red").save(folder/"a.jpg", exif=exif)
+    Image.new("RGB", (40, 20)).save(folder/"b.JPG")
+    count, points = photos_to_jpeg(folder, tmp_path/"out")
+    assert count == 2 and list(points["photo"]) == ["a.jpg"]
+    assert points.geometry.iloc[0].coords[0] == pytest.approx((-75.86, -22.72))
+    with Image.open(tmp_path/"out"/"a.jpg") as image:
+        assert image.size == (20, 40) and image.getexif().get(274, 1) == 1
+
+
+def test_heic_photo(tmp_path):
+    heif = pytest.importorskip("pillow_heif")
+    heif.register_heif_opener()
+    folder = tmp_path/"photos"
+    folder.mkdir()
+    exif = Image.Exif()
+    exif.get_ifd(34853).update({1: "N", 2: (22.0, 43.0, 12.0), 3: "E", 4: (75.0, 51.0, 36.0)})
+    Image.new("RGB", (64, 32), "blue").save(folder/"IMG_1.HEIC", format="HEIF", exif=exif.tobytes())
+    count, points = photos_to_jpeg(folder, tmp_path/"out")
+    assert count == 1 and points.geometry.iloc[0].coords[0] == pytest.approx((75.86, 22.72))
+
+
+def test_draw_boxes(tmp_path):
+    Image.new("RGB", (100, 60), "white").save(tmp_path/"a.jpg")
+    coco = {"images": [{"id": 1, "file_name": "a.jpg"}, {"id": 2, "file_name": "gone.jpg"}, {"id": 3, "file_name": "x.jpg"}],
+            "categories": [{"id": 5, "name": "ship"}],
+            "annotations": [{"image_id": 1, "category_id": 5, "bbox": [20, 30, 40, 20]},
+                            {"image_id": 2, "category_id": 5, "bbox": [0, 0, 5, 5]}]}
+    (tmp_path/"c.json").write_text(json.dumps(coco))
+    written, missing = draw_boxes(tmp_path/"c.json", tmp_path, tmp_path/"out")
+    assert [p.name for p in written] == ["a_boxes.png"] and missing == ["gone.jpg"]
+    image = np.asarray(Image.open(written[0])).astype(int)
+    orange = (abs(image-[0xE6, 0x9F, 0]).sum(axis=2) == 0)
+    assert orange[50, 20:61].all() and orange[30:51, 60].all() and not orange[40, 40] and not orange[52:].any()
+
+
+# vector tools -------------------------------------------------------------
+
+def test_grid(tmp_path):
+    vector(tmp_path/"a.gpkg", [box(X, Y, X+2000, Y+1000), box(X+5500, Y+100, X+5900, Y+200)], name=["one", "two"])
+    grid = grid_over_area(tmp_path/"a.gpkg", 1000)
+    assert list(grid["name"]) == ["one", "one", "two"] and list(grid["cell"]) == [1, 2, 1]
+    assert grid.geometry.iloc[0].equals(box(X, Y, X+1000, Y+1000))
+    assert grid["centre"].iloc[2].coords[0] == (X+5500, Y+500)
+    far = grid_over_area(tmp_path/"a.gpkg", 1000, "EPSG:4326")
+    assert far.crs.to_epsg() == 4326 and far.to_crs(32643).area.iloc[0] == pytest.approx(1e6, rel=1e-6)
+    with pytest.raises(ValueError):
+        grid_over_area(tmp_path/"a.gpkg", 0)
+
+
+def test_points_at_image_time(tmp_path):
+    image = write(tmp_path/"S1D_IW_GRDH_1SDV_20261124T005315_20261124T005340_x.tif", np.ones((100, 100), "uint8"))
+    inside = gpd.GeoSeries([Point(X+500, Y-500)], crs=32643).to_crs(4326).iloc[0]
+    rows = [("A", "2026-11-24 00:50:15", inside.x), ("A", "2026-11-24T00:54:15Z", inside.x),
+            ("B", "2026-11-24T06:23:15+05:30", inside.x), ("C", "2026-11-23 00:53:15", inside.x),
+            ("D", "2026-11-24 00:53:15", inside.x+1), ("E", "unknown", inside.x)]
+    (tmp_path/"t.csv").write_text("ship,time,lon,lat\n"+"".join(f"{s},{t},{x},{inside.y}\n" for s, t, x in rows))
+    every = points_at_image_time(tmp_path/"t.csv", image, "time", "lon", "lat", 5)
+    assert list(every["ship"]) == ["A", "A", "B"]  # C is a day early, D is outside
+    assert list(every["minutes_from_image"]) == [-3, 1, 0]
+    closest = points_at_image_time(tmp_path/"t.csv", image, "time", "lon", "lat", 5, "ship")
+    assert dict(zip(closest["ship"], closest["minutes_from_image"])) == {"A": 1, "B": 0}
+    with pytest.raises(ValueError, match="--image-time"):
+        time_from_name("scene.tif")
+
+
+def test_zip_shapefiles(tmp_path):
+    folder = tmp_path/"in"
+    folder.mkdir()
+    for name in ("ships", "ships_2"):
+        vector(folder/f"{name}.shp", [Point(X, Y)], id=[1])
+    paths = zip_shapefiles(folder, tmp_path/"out")
+    assert [p.name for p in paths] == ["ships.zip", "ships_2.zip"]
+    assert all(n.startswith("ships.") for n in zipfile.ZipFile(paths[0]).namelist())
+    assert len(gpd.read_file(paths[1])) == 1 and (folder/"ships.shp").exists()
+    (folder/"ships.dbf").unlink()
+    with pytest.raises(ValueError, match="incomplete"):
+        zip_shapefiles(folder, tmp_path/"out")
+
+
+# Copernicus Data Space ----------------------------------------------------
+
+AREA = [75.8, 22.6, 75.95, 22.8]
+
+
+def product(number, content=b"", **more):
+    return {"Id": str(number), "Name": f"S1D_{number}.SAFE", "ContentLength": len(content), "Online": True,
+            "ContentDate": {"Start": "2026-11-24T00:53:15Z"}, "GeoFootprint": box(75.8, 22.6, 75.875, 22.8).__geo_interface__,
+            "Checksum": [{"Algorithm": "MD5", "Value": hashlib.md5(content).hexdigest()}],
+            "Attributes": [{"Name": "polarisationChannels", "Value": "VV&VH"}], **more}
+
+
+def test_copernicus_query():
+    url = download_copernicus.build_query("S1-GRD", AREA, "2026-11-01", "2026-11-30", "descending", "VV+VH")
+    query = download_copernicus.urllib.parse.parse_qs(url.split("?")[1])
+    text = query["$filter"][0]
+    assert "'IW_GRDH_1S'" in text and "'DESCENDING'" in text and "'VV&VH'" in text  # & is part of the value
+    assert "Start ge 2026-11-01T00" in text and "Start lt 2026-12-01T00" in text  # the last day is included
+    assert "POLYGON((75.800000 22.600000," in text and "+" not in url
+    cloudy = download_copernicus.build_query("S2-L2A", AREA, "2026-11-01", "2026-11-30", cloud=20)
+    assert "'cloudCover' and att/OData.CSC.DoubleAttribute/Value le 20.00" in download_copernicus.urllib.parse.unquote(cloudy)
+    for wrong in (dict(product="S1-GRD", cloud=20), dict(product="S2-L2A", orbit="ascending")):
+        with pytest.raises(ValueError):
+            download_copernicus.build_query(bbox=AREA, start="2026-11-01", end="2026-11-30", **wrong)
+
+
+def test_copernicus_search_reads_every_page(monkeypatch):
+    pages = {"first": {"value": [product(1)], "@odata.nextLink": "second"}, "second": {"value": [product(1), product(2)]}}
+    monkeypatch.setattr(download_copernicus, "get_json", pages.get)
+    found = download_copernicus.search("first", AREA)
+    assert [i["Id"] for i in found] == ["1", "2"] and found[0]["coverage"] == pytest.approx(50)
+    assert "VV+VH" in download_copernicus.describe(found[0])
+
+
+@pytest.fixture
+def archive(monkeypatch):
+    """Stand-in for the download service. Keeps the headers it received."""
+    memory = io.BytesIO()
+    with zipfile.ZipFile(memory, "w") as file:
+        file.writestr("S1D_1.SAFE/manifest.safe", "test "*1000)
+    seen = {"content": memory.getvalue(), "headers": []}
+
+    class Opener:
+        def open(self, request, timeout):
+            seen["headers"].append((request.full_url, request.get_header("Authorization")))
+            return io.BytesIO(seen["content"])
+    monkeypatch.setattr(download_copernicus.urllib.request, "build_opener", lambda *a: Opener())
+    return seen
+
+
+def test_copernicus_download(tmp_path, archive):
+    item = product(1, archive["content"])
+    path, same = download_copernicus.download(item, "secret", tmp_path)
+    assert path.name == "S1D_1.zip" and same and zipfile.is_zipfile(path)
+    assert archive["headers"] == [("https://download.dataspace.copernicus.eu/odata/v1/Products(1)/$value", "Bearer secret")]
+    assert download_copernicus.download(item, "secret", tmp_path)[0] == path and len(archive["headers"]) == 1
+    archive["content"] = archive["content"][:-100]
+    with pytest.raises(OSError, match="damaged"):
+        download_copernicus.download(product(2), "secret", tmp_path)
+    assert [p.name for p in tmp_path.iterdir()] == ["S1D_1.zip"]
+
+
+@pytest.mark.parametrize("address, allowed", [
+    ("https://download.dataspace.copernicus.eu/x", True), ("https://example.com/x", False),
+    ("https://dataspace.copernicus.eu.example.com/x", False), ("http://download.dataspace.copernicus.eu/x", False)])
+def test_copernicus_login_stays_on_the_service(address, allowed):
+    request = download_copernicus.urllib.request.Request("https://download.dataspace.copernicus.eu/a",
+                                                         headers={"Authorization": "Bearer secret"})
+    follow = lambda: download_copernicus.SameService().redirect_request(request, None, 302, "", {}, address)
+    if allowed:
+        assert follow().full_url == address
+    else:
+        with pytest.raises(OSError, match="another site"):
+            follow()
 
 
 def test_notebook_is_valid_python():

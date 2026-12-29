@@ -8,6 +8,7 @@ import rasterio
 from rasterio.features import geometry_mask, geometry_window, shapes
 from rasterio.mask import mask as raster_mask
 from rasterio.warp import Resampling, calculate_default_transform, reproject, transform_bounds
+from rasterio.windows import Window
 from shapely.geometry import shape
 
 CAP_STYLES = {1: "round", 2: "flat", 3: "square"}
@@ -92,6 +93,46 @@ def extract_band(raster_path, output_path, band):
         profile.update(driver="GTiff", count=1)
         with rasterio.open(output_path, "w", **profile) as dst:
             dst.write(src.read(band), 1)
+
+
+def extract_bands(raster_path, output_path, bands):
+    """Copy several bands to a new file in the order given, for example [4, 3, 2]."""
+    with rasterio.open(raster_path) as src:
+        profile = {k: src.profile[k] for k in ("crs", "transform", "width", "height", "dtype", "nodata")}
+        with rasterio.open(output_path, "w", driver="GTiff", count=len(bands), compress="deflate", **profile) as dst:
+            for number, band in enumerate(bands, 1):
+                dst.write(src.read(band), number)
+                dst.set_band_description(number, src.descriptions[band-1] or f"band {band}")
+
+
+def fill_nodata_value(raster_path, output_path, nodata):
+    """Give every missing pixel (no data, NaN or infinite) one value and record it as no data."""
+    with rasterio.open(raster_path) as src:
+        dtype = np.dtype(src.dtypes[0])
+        if not np.issubdtype(dtype, np.floating) and not np.iinfo(dtype).min <= nodata <= np.iinfo(dtype).max:
+            raise ValueError(f"{nodata} does not fit in {dtype}")
+        data = src.read()
+        missing = (src.read_masks() == 0) | ~np.isfinite(data)
+        if not np.isnan(nodata) and (data[~missing] == nodata).any():
+            raise ValueError(f"{nodata} is a real value in this image; choose another number")
+        data[missing] = nodata
+        profile = {k: src.profile[k] for k in ("crs", "transform", "width", "height", "count", "dtype")}
+        with rasterio.open(output_path, "w", driver="GTiff", nodata=nodata, compress="deflate", **profile) as dst:
+            dst.write(data)
+
+
+def trim_nodata(raster_path, output_path):
+    """Cut away rows and columns at the edges that hold no data in every band."""
+    with rasterio.open(raster_path) as src:
+        valid = ((src.read_masks() > 0) & np.isfinite(src.read())).any(axis=0)
+        if not valid.any():
+            raise ValueError("The image has no valid pixels")
+        rows, columns = np.flatnonzero(valid.any(axis=1)), np.flatnonzero(valid.any(axis=0))
+        window = Window(columns[0], rows[0], columns[-1]-columns[0]+1, rows[-1]-rows[0]+1)
+        profile = {k: src.profile[k] for k in ("crs", "count", "dtype", "nodata")}
+        with rasterio.open(output_path, "w", driver="GTiff", width=window.width, height=window.height,
+                           transform=src.window_transform(window), compress="deflate", **profile) as dst:
+            dst.write(src.read(window=window))
 
 
 def _write_float(output_path, array, profile):
