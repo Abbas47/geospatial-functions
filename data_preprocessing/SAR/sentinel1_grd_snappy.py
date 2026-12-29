@@ -7,16 +7,23 @@ This one needs SNAP's Python interface: esa_snappy, or snappy in older versions.
 the SNAP products inside Python; use sentinel1_grd.py if the Python interface is not set up.
 """
 import argparse
+import os
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from sentinel1_grd import FILTERS, build_graph, choose_epsg, to_decibels
+from sentinel1_grd import FILTERS, build_graph, check_bbox, check_memory, choose_epsg, to_decibels
 
 
-def load_snappy():
-    """SNAP's Python interface."""
+def load_snappy(max_memory=None):
+    """SNAP's Python interface. The memory limit works only before SNAP is first loaded in a Python session."""
+    if max_memory:
+        limit = f"-Xmx{check_memory(max_memory)}"
+        if "esa_snappy" in sys.modules or "snappy" in sys.modules:
+            raise RuntimeError("SNAP is already loaded; set max_memory before that")
+        # SNAP starts Java with the limit in its own settings file; Java lets this variable overrule it.
+        os.environ["_JAVA_OPTIONS"] = f"{os.environ.get('_JAVA_OPTIONS', '')} {limit}".strip()
     try:
         import esa_snappy as snappy
     except ImportError:
@@ -64,8 +71,8 @@ def preprocess(product, output_folder, epsg=None, pixel_size=10, bbox=None, spec
     product, output_folder = Path(product), Path(output_folder)
     if "_GRD" not in product.name:
         raise ValueError(f"{product.name} is not a Sentinel-1 GRD product")
-    if bbox and not (bbox[0] < bbox[2] and bbox[1] < bbox[3]):
-        raise ValueError("bbox must be west south east north")
+    if bbox:
+        check_bbox(product, bbox)
     snappy = snappy or load_snappy()
     epsg = epsg or choose_epsg(product, bbox)
     output_folder.mkdir(parents=True, exist_ok=True)
@@ -77,7 +84,9 @@ def preprocess(product, output_folder, epsg=None, pixel_size=10, bbox=None, spec
             raise RuntimeError(f"SNAP could not read {product.name}")
         try:
             result = run_steps(snappy, source, steps)
-            snappy.ProductIO.writeProduct(result, str(Path(folder)/"result.dim"), "BEAM-DIMAP")
+            # Not ProductIO.writeProduct: when SNAP runs out of memory, that leaves holes and gives no error.
+            snappy.GPF.writeProduct(result, snappy.File(str(Path(folder)/"result.dim")), "BEAM-DIMAP", False,
+                                    snappy.ProgressMonitor.NULL)
             result.dispose()
         finally:
             source.dispose()
@@ -119,13 +128,15 @@ def main(argv=None):
                    help="Precise orbits are ready a few weeks after the image; use restituted before that")
     p.add_argument("--keep-sea", action="store_true", help="Keep areas without elevation, such as the sea")
     p.add_argument("--linear", action="store_true", help="Write linear power, not decibels")
+    p.add_argument("--max-memory",
+                   help="Most memory that SNAP's Java may use, for example 4G; SNAP's own setting by default")
     p.add_argument("--scratch", help="Folder for large temporary files")
     a = p.parse_args(argv)
     failed = []
     try:
         products = find_products(a.products)
-        snappy = load_snappy()
-    except (OSError, RuntimeError) as error:
+        snappy = load_snappy(a.max_memory)
+    except (OSError, ValueError, RuntimeError) as error:
         sys.exit(f"error: {error}")
     for product in products:
         try:

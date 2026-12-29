@@ -22,6 +22,7 @@ from pathlib import Path
 
 import numpy as np
 import rasterio
+from shapely.geometry import Polygon, box
 
 FILTERS = ["Boxcar", "Median", "Frost", "Gamma Map", "Lee", "Refined Lee", "Lee Sigma"]
 
@@ -42,6 +43,25 @@ def read_footprint(product):
         raise ValueError(f"{product.name} has no footprint")
     pairs = [pair.split(",") for pair in found[1].split()]
     return [(float(lon), float(lat)) for lat, lon in pairs]
+
+
+def check_bbox(product, bbox):
+    """Stop early if the area is not west south east north, or is outside the product."""
+    if not (bbox[0] < bbox[2] and bbox[1] < bbox[3]):
+        raise ValueError("bbox must be west south east north")
+    footprint = Polygon(read_footprint(product))
+    west, south, east, north = footprint.bounds
+    # A product across the date line has longitudes near -180 and 180, so its outline is not usable here.
+    if east-west <= 180 and not footprint.intersects(box(*bbox)):
+        raise ValueError(f"bbox is outside {Path(product).name}, which covers about "
+                         f"{west:.2f} {south:.2f} {east:.2f} {north:.2f} (west south east north)")
+
+
+def check_memory(value):
+    """Memory limit in the form that Java takes, for example 4G or 3500M."""
+    if not re.fullmatch(r"[1-9]\d*[MG]", value):
+        raise ValueError(f"max memory must look like 4G or 3500M, not {value}")
+    return value
 
 
 def utm_epsg(longitude, latitude):
@@ -133,13 +153,14 @@ def find_gpt(path=None):
 
 
 def preprocess(product, output_folder, epsg=None, pixel_size=10, bbox=None, speckle_filter=None, orbit="precise",
-               keep_sea=False, linear=False, gpt=None, memory=None, scratch=None):
+               keep_sea=False, linear=False, gpt=None, memory=None, scratch=None, max_memory=None):
     """Process one product. Returns {polarisation: file}."""
     product, output_folder = Path(product), Path(output_folder)
     if "_GRD" not in product.name:
         raise ValueError(f"{product.name} is not a Sentinel-1 GRD product")
-    if bbox and not (bbox[0] < bbox[2] and bbox[1] < bbox[3]):
-        raise ValueError("bbox must be west south east north")
+    if bbox:
+        check_bbox(product, bbox)
+    limit = [f"-J-Xmx{check_memory(max_memory)}"] if max_memory else []
     program = find_gpt(gpt)
     epsg = epsg or choose_epsg(product, bbox)
     output_folder.mkdir(parents=True, exist_ok=True)
@@ -148,7 +169,7 @@ def preprocess(product, output_folder, epsg=None, pixel_size=10, bbox=None, spec
         graph = Path(folder)/"graph.xml"
         target = Path(folder)/"result.dim"
         graph.write_text(build_graph(product, target, epsg, pixel_size, bbox, speckle_filter, orbit, keep_sea))
-        command = [program, str(graph), "-e"] + (["-c", memory] if memory else [])
+        command = [program, str(graph), "-e"] + (["-c", memory] if memory else []) + limit
         if subprocess.run(command).returncode:
             raise RuntimeError("SNAP stopped with an error; its message is above")
         bands = sorted(Path(folder, "result.data").glob("Sigma0_*.img"))
@@ -177,7 +198,9 @@ def main(argv=None):
     p.add_argument("--keep-sea", action="store_true", help="Keep areas without elevation, such as the sea")
     p.add_argument("--linear", action="store_true", help="Write linear power, not decibels")
     p.add_argument("--gpt", help="Path of SNAP's gpt program")
-    p.add_argument("--memory", help="SNAP tile cache, for example 4G")
+    p.add_argument("--max-memory",
+                   help="Most memory that SNAP's Java may use, for example 4G; SNAP's own setting by default")
+    p.add_argument("--memory", help="SNAP tile cache, a part of that memory, for example 1G")
     p.add_argument("--scratch", help="Folder for large temporary files")
     p.add_argument("--print-graph", action="store_true", help="Show the SNAP graph and stop")
     a = p.parse_args(argv)
@@ -188,7 +211,7 @@ def main(argv=None):
                               a.keep_sea))
             return
         for path in preprocess(a.product, a.output_folder, a.epsg, a.pixel_size, a.bbox, a.speckle_filter, a.orbit,
-                               a.keep_sea, a.linear, a.gpt, a.memory, a.scratch).values():
+                               a.keep_sea, a.linear, a.gpt, a.memory, a.scratch, a.max_memory).values():
             print(path)
     except (OSError, ValueError, RuntimeError) as error:
         sys.exit(f"error: {error}")

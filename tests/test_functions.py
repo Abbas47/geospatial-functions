@@ -745,7 +745,8 @@ def test_copernicus_login_stays_on_the_service(address, allowed):
 class FakeSnappy:
     """A stand-in for SNAP's Python interface. It records the calls and writes with the stand-in for gpt."""
     def __init__(self, gpt):
-        self.calls, outer = [], self
+        self.calls, self.write_error, outer = [], None, self
+        self.File, self.ProgressMonitor = str, SimpleNamespace(NULL=None)
 
         class HashMap(dict):
             put = dict.__setitem__
@@ -760,18 +761,20 @@ class FakeSnappy:
                 outer.calls.append((operator, dict(values)))
                 return Product()
 
-        class ProductIO:
             @staticmethod
-            def readProduct(path):
-                return None if "broken" in path else Product()
-
-            @staticmethod
-            def writeProduct(product, path, file_format):
+            def writeProduct(product, path, file_format, incremental, monitor):
                 assert file_format == "BEAM-DIMAP"
+                if outer.write_error:
+                    raise RuntimeError(outer.write_error)
                 graph = Path(path).with_name("fake.xml")
                 graph.write_text(f"<graph><node id='Read'><parameters><file>x</file></parameters></node>"
                                  f"<node id='Write'><parameters><file>{path}</file></parameters></node></graph>")
                 subprocess.run([gpt, str(graph)], check=True)
+
+        class ProductIO:
+            @staticmethod
+            def readProduct(path):
+                return None if "broken" in path else Product()
         self.HashMap, self.GPF, self.ProductIO = HashMap, GPF, ProductIO
 
 
@@ -801,7 +804,7 @@ def test_sar_snappy_folder_and_errors(tmp_path, grd, gpt, monkeypatch, capsys):
         sentinel1_grd_snappy.find_products(folder)
     good = grd.rename(folder/grd.name)
     (folder/"broken_GRDH.zip").write_bytes(good.read_bytes())
-    monkeypatch.setattr(sentinel1_grd_snappy, "load_snappy", lambda: FakeSnappy(gpt))
+    monkeypatch.setattr(sentinel1_grd_snappy, "load_snappy", lambda max_memory=None: FakeSnappy(gpt))
     with pytest.raises(SystemExit, match="1 of 2 products failed"):
         sentinel1_grd_snappy.main([str(folder), str(tmp_path/"out")])
     assert "could not read broken_GRDH.zip" in capsys.readouterr().err
@@ -814,6 +817,52 @@ def test_sar_snappy_folder_and_errors(tmp_path, grd, gpt, monkeypatch, capsys):
     monkeypatch.setitem(sys.modules, "snappy", SimpleNamespace())
     with pytest.raises(RuntimeError, match="compression library"):
         sentinel1_grd_snappy.load_snappy()
+
+
+def test_sar_bbox_outside_product(tmp_path, grd, gpt, monkeypatch):
+    sentinel1_grd.check_bbox(grd, [75.7, 22.6, 76, 22.8])
+    sentinel1_grd.check_bbox(grd, [76.5, 23, 79, 25])  # partly inside
+    for run in (lambda b: sentinel1_grd.preprocess(grd, tmp_path/"o", bbox=b, gpt=gpt),
+                lambda b: sentinel1_grd_snappy.preprocess(grd, tmp_path/"o", bbox=b, snappy=FakeSnappy(gpt))):
+        with pytest.raises(ValueError, match="bbox is outside .* 74.20 22.00 77.00 23.90"):
+            run([1, 50, 1.2, 50.2])
+        with pytest.raises(ValueError, match="west south east north"):
+            run([76, 22.6, 75.7, 22.8])
+    # Inside the bounding rectangle, but beside the tilted outline
+    with pytest.raises(ValueError, match="outside"):
+        sentinel1_grd.check_bbox(grd, [74.21, 22.01, 74.25, 22.05])
+    monkeypatch.setattr(sentinel1_grd, "read_footprint", lambda p: [(179, 0), (-179, 0), (-179, 2), (179, 2)])
+    sentinel1_grd.check_bbox(grd, [179.2, 0.5, 179.8, 1])
+
+
+def test_sar_snappy_out_of_memory_leaves_no_file(tmp_path, grd, gpt):
+    fake = FakeSnappy(gpt)
+    fake.write_error = "Java heap space"
+    with pytest.raises(RuntimeError, match="Java heap space"):
+        sentinel1_grd_snappy.preprocess(grd, tmp_path/"o", snappy=fake)
+    assert list((tmp_path/"o").iterdir()) == []
+
+
+def test_sar_memory_limit(tmp_path, grd, gpt, monkeypatch):
+    commands, run = [], subprocess.run
+    monkeypatch.setattr(sentinel1_grd.subprocess, "run", lambda c, **k: commands.append(c) or run(c, **k))
+    sentinel1_grd.preprocess(grd, tmp_path/"a", gpt=gpt, max_memory="4G", memory="1G")
+    sentinel1_grd.preprocess(grd, tmp_path/"b", gpt=gpt)
+    assert commands[0][2:] == ["-e", "-c", "1G", "-J-Xmx4G"] and commands[1][2:] == ["-e"]
+    for wrong in ("4", "4 GB", "0G", "lots"):
+        with pytest.raises(ValueError, match="must look like"):
+            sentinel1_grd.preprocess(grd, tmp_path/"c", gpt=gpt, max_memory=wrong)
+    fake = SimpleNamespace(GPF=None)
+    monkeypatch.setenv("_JAVA_OPTIONS", "-Dx=1")
+    monkeypatch.setitem(sys.modules, "snappy", fake)
+    with pytest.raises(RuntimeError, match="already loaded"):
+        sentinel1_grd_snappy.load_snappy("4G")
+    monkeypatch.delitem(sys.modules, "snappy")
+    monkeypatch.syspath_prepend(tmp_path)
+    (tmp_path/"esa_snappy.py").write_text("GPF = None")
+    assert sentinel1_grd_snappy.load_snappy("4G").GPF is None
+    assert sentinel1_grd_snappy.os.environ["_JAVA_OPTIONS"] == "-Dx=1 -Xmx4G"
+    del sys.modules["esa_snappy"]
 
 
 def test_notebook_is_valid_python():

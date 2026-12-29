@@ -165,6 +165,9 @@ There are two scripts with the same steps, settings and output names:
 python data_preprocessing/SAR/sentinel1_grd_snappy.py products/ output --bbox 75.7 22.6 76.0 22.8 --speckle-filter Lee
 ```
 
+SNAP can use most of a computer's memory. On a computer with 16 GB, set a limit with `--max-memory 4G`, in either script,
+and process a part of the scene with `--bbox`. `--memory` in `sentinel1_grd.py` sets only SNAP's tile cache.
+
 ## Provenance
 
 This version was prepared with AI assistance.
