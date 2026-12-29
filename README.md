@@ -132,3 +132,7 @@ a very bright target; here they become no data. `--print-graph` shows the graph 
 ## Provenance
 
 This version was prepared with AI assistance.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
