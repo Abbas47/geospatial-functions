@@ -35,7 +35,8 @@ Each script shows its options with `--help`.
 | Download Sentinel-2, Landsat 8 or MODIS from Google Earth Engine | `data_acquisition/GEE/gee_catalogue_data_download.ipynb` |
 | Check a GeoTIFF for common problems | `data_check/check_raster.py` |
 | Copy only the usable tiles of a folder, with a report | `data_check/select_tiles.py` |
-| Sentinel-1 GRD to terrain-corrected backscatter in decibels, with ESA SNAP | `data_preprocessing/SAR/sentinel1_grd.py` |
+| Sentinel-1 GRD to terrain-corrected backscatter in decibels, with ESA SNAP's `gpt` program | `data_preprocessing/SAR/sentinel1_grd.py` |
+| The same through SNAP's Python interface, for one product or a folder | `data_preprocessing/SAR/sentinel1_grd_snappy.py` |
 | Cut a GeoTIFF into tiles that keep their position | `data_slicing/slicing_rasterio.py` |
 | Cut an image into equal arrays | `data_slicing/slicing_numpy.py` |
 | Join tiles again | `data_stitching/stitch.py` |
@@ -94,7 +95,7 @@ extract_polygonvalue("ndvi.tif", "fields.gpkg", "fields_ndvi.gpkg")
 | COCO masks, box drawing, photos, records near an image, shapefile zips, S3 | Automated tests only; S3 with a stand-in, not a real bucket |
 | Sentinel-2 download | Automated tests with a local server; clipped pixels compared with a full tile; and a live run for Indore from the public archive with `--place` and `--clip` |
 | Copernicus Data Space | Every product type searched in the live catalogue; the download tested with a stand-in. **No product has been downloaded with an account yet** |
-| Sentinel-1 preprocessing | Setting names compared with ESA's source code for SNAP 10 to 14, and automated tests with a stand-in for SNAP. **Not yet run with SNAP itself** |
+| Sentinel-1 preprocessing | Setting names compared with ESA's source code for SNAP 10 to 14, and automated tests of both scripts with stand-ins for SNAP. Both also run in SNAP 8 on part of a real scene of southern Thailand (22 December 2022), with SRTM elevation: identical outputs. On a scene with known pixel values, calibration was within 0.001 dB and positions within 2 m of the expected ones. **Not yet run with SNAP 10 to 14 or with the Copernicus elevation model** |
 | Earth Engine notebook | Syntax only. **It was not run**, because it needs an account |
 
 ## Limits
@@ -152,6 +153,17 @@ with SNAP's command-line tool, `gpt`. The steps and their order follow ESA's hel
 
 The script itself converts to decibels. SNAP's own step writes values of zero or less as about 0 dB, which looks like
 a very bright target; here they become no data. `--print-graph` shows the graph without running SNAP.
+
+There are two scripts with the same steps, settings and output names:
+
+| Script | Runs SNAP through | Choose it when |
+|---|---|---|
+| `sentinel1_grd.py` | The `gpt` command-line program | You want the simplest setup |
+| `sentinel1_grd_snappy.py` | The Python interface, `esa_snappy` (`snappy` in older versions) | You want a whole folder in one run, or the SNAP products inside Python |
+
+```bash
+python data_preprocessing/SAR/sentinel1_grd_snappy.py products/ output --bbox 75.7 22.6 76.0 22.8 --speckle-filter Lee
+```
 
 ## Provenance
 

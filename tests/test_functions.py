@@ -3,6 +3,7 @@ import hashlib
 import http.server
 import io
 import json
+import subprocess
 import sys
 import threading
 import xml.etree.ElementTree as ET
@@ -31,6 +32,7 @@ from stitch import stitch_rasters, stitch_tiles
 import download_copernicus
 import download_sentinel2
 import sentinel1_grd
+import sentinel1_grd_snappy
 from draw_boxes import draw_boxes
 from grid_over_area import grid_over_area
 from photos_to_jpeg import photos_to_jpeg
@@ -738,6 +740,80 @@ def test_copernicus_login_stays_on_the_service(address, allowed):
     else:
         with pytest.raises(OSError, match="another site"):
             follow()
+
+
+class FakeSnappy:
+    """A stand-in for SNAP's Python interface. It records the calls and writes with the stand-in for gpt."""
+    def __init__(self, gpt):
+        self.calls, outer = [], self
+
+        class HashMap(dict):
+            put = dict.__setitem__
+
+        class Product:
+            def dispose(self):
+                pass
+
+        class GPF:
+            @staticmethod
+            def createProduct(operator, values, source):
+                outer.calls.append((operator, dict(values)))
+                return Product()
+
+        class ProductIO:
+            @staticmethod
+            def readProduct(path):
+                return None if "broken" in path else Product()
+
+            @staticmethod
+            def writeProduct(product, path, file_format):
+                assert file_format == "BEAM-DIMAP"
+                graph = Path(path).with_name("fake.xml")
+                graph.write_text(f"<graph><node id='Read'><parameters><file>x</file></parameters></node>"
+                                 f"<node id='Write'><parameters><file>{path}</file></parameters></node></graph>")
+                subprocess.run([gpt, str(graph)], check=True)
+        self.HashMap, self.GPF, self.ProductIO = HashMap, GPF, ProductIO
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="The stand-in program is a script")
+def test_sar_snappy_gives_the_same_files_as_gpt(tmp_path, grd, gpt):
+    fake = FakeSnappy(gpt)
+    options = dict(bbox=[75.7, 22.6, 76, 22.8], speckle_filter="Lee", pixel_size=20)
+    with_gpt = sentinel1_grd.preprocess(grd, tmp_path/"a", gpt=gpt, **options)
+    with_python = sentinel1_grd_snappy.preprocess(grd, tmp_path/"b", snappy=fake, **options)
+    assert [p.name for p in with_gpt.values()] == [p.name for p in with_python.values()]
+    for polarisation, path in with_gpt.items():
+        np.testing.assert_array_equal(read(path), read(with_python[polarisation]))
+    assert [c[0] for c in fake.calls] == ["Apply-Orbit-File", "Remove-GRD-Border-Noise", "ThermalNoiseRemoval",
+                                          "Calibration", "Subset", "Speckle-Filter", "Terrain-Correction"]
+    assert fake.calls[2][1] == {"removeThermalNoise": True}
+    assert fake.calls[3][1] == {"outputSigmaBand": True, "outputImageScaleInDb": False}
+    assert fake.calls[6][1] == {"demName": "Copernicus 30m Global DEM", "pixelSpacingInMeter": 20.0,
+                                "mapProjection": "EPSG:32643", "nodataValueAtSea": True}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="The stand-in program is a script")
+def test_sar_snappy_folder_and_errors(tmp_path, grd, gpt, monkeypatch, capsys):
+    folder = tmp_path/"products"
+    folder.mkdir()
+    (folder/"notes.txt").write_text("x")
+    with pytest.raises(FileNotFoundError, match="No Sentinel-1 GRD"):
+        sentinel1_grd_snappy.find_products(folder)
+    good = grd.rename(folder/grd.name)
+    (folder/"broken_GRDH.zip").write_bytes(good.read_bytes())
+    monkeypatch.setattr(sentinel1_grd_snappy, "load_snappy", lambda: FakeSnappy(gpt))
+    with pytest.raises(SystemExit, match="1 of 2 products failed"):
+        sentinel1_grd_snappy.main([str(folder), str(tmp_path/"out")])
+    assert "could not read broken_GRDH.zip" in capsys.readouterr().err
+    assert len(list((tmp_path/"out").iterdir())) == 2
+    monkeypatch.undo()
+    monkeypatch.setitem(sys.modules, "esa_snappy", None)
+    monkeypatch.setitem(sys.modules, "snappy", None)
+    with pytest.raises(RuntimeError, match="was not found"):
+        sentinel1_grd_snappy.load_snappy()
+    monkeypatch.setitem(sys.modules, "snappy", SimpleNamespace())
+    with pytest.raises(RuntimeError, match="compression library"):
+        sentinel1_grd_snappy.load_snappy()
 
 
 def test_notebook_is_valid_python():
