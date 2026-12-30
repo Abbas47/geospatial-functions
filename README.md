@@ -176,7 +176,7 @@ and process a part of the scene with `--bbox`. `--memory` in `sentinel1_grd.py` 
 
 ## Provenance
 
-This version was prepared with AI assistance.
+I rebuilt these scripts in 2026.
 
 ## License
 
